@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Resource Manager — ThoughtSol</title>
+  <title>Resource Manager</title>
 
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
@@ -616,13 +616,13 @@ function LoginScreen({ sb, onLogin, onReconfigure }) {
           </div>
           <div>
             <h1 className="text-lg font-semibold text-slate-800">Resource Manager</h1>
-            <p className="text-xs text-slate-400">ThoughtSol</p>
+          
           </div>
         </div>
 
         <form onSubmit={handleLogin} className="space-y-4">
           <FormField label="Email" required>
-            <TextInput value={email} onChange={setEmail} placeholder="you@thoughtsol.in" type="email" />
+            <TextInput value={email} onChange={setEmail} placeholder="you@example.in" type="email" />
           </FormField>
           <FormField label="Password" required>
             <TextInput value={password} onChange={setPassword} placeholder="••••••••" type="password" />
@@ -1424,7 +1424,7 @@ function MainApp({ sb, user, onSignOut }) {
               <Icon name="users" size={14} className="text-white" />
             </div>
             <span className="font-semibold text-slate-800 text-sm">Resource Manager</span>
-            <span className="text-xs text-slate-400 hidden sm:inline">ThoughtSol</span>
+            
           </div>
 
           {/* Tabs */}
@@ -1484,7 +1484,7 @@ function MainApp({ sb, user, onSignOut }) {
       {confirm    && <ConfirmModal label={confirm.label} onYes={confirm.onYes} onNo={() => setConfirm(null)} />}
 
       <footer className="border-t border-slate-100 px-6 py-3 text-center text-xs text-slate-400">
-        Resource Manager · ThoughtSol · Powered by Supabase
+        Resource Manager · Powered by Supabase
       </footer>
     </div>
   );
