@@ -1,0 +1,1560 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Resource Manager</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- React 18 -->
+  <script crossorigin src="https://unpkg.com/react@18.2.0/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18.2.0/umd/react-dom.development.js"></script>
+
+  <!-- Supabase JS client -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+
+  <!-- PapaParse (CSV import) -->
+  <script src="https://unpkg.com/papaparse@5.4.1/papaparse.min.js"></script>
+
+  <!-- Babel Standalone (JSX in browser) -->
+  <script src="https://unpkg.com/@babel/standalone@7.24.4/babel.min.js"></script>
+
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+    .scrollbar-thin { scrollbar-width: thin; }
+    .scrollbar-thin::-webkit-scrollbar { width: 5px; height: 5px; }
+    .scrollbar-thin::-webkit-scrollbar-track { background: transparent; }
+    .scrollbar-thin::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+    .modal-backdrop { animation: fadeIn 0.15s ease; }
+    .modal-panel    { animation: slideUp 0.18s ease; }
+    @keyframes fadeIn { from { opacity: 0; }               to { opacity: 1; }              }
+    @keyframes slideUp{ from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 antialiased min-h-screen">
+
+<div id="root"></div>
+
+<script type="text/babel">
+
+// ============================================================
+// 1. GLOBALS
+// ============================================================
+const { useState, useEffect, useMemo, useCallback, useRef } = React;
+const Papa = window.Papa;
+const { createClient } = window.supabase;
+
+// ============================================================
+// 2. CONSTANTS
+// ============================================================
+const STATUSES         = ["Allocated", "Free"];
+const TEAMS            = ["AI", "ML", "DE"];
+const PROJECT_STATUSES = ["Active", "On Hold", "Completed"];
+
+const CONFIG_KEY = "rm:supabase:config";
+
+const STATUS_COLORS = {
+  Allocated: "bg-blue-100 text-blue-800 border border-blue-200",
+  Free:      "bg-emerald-100 text-emerald-800 border border-emerald-200",
+};
+const PROJECT_STATUS_COLORS = {
+  Active:    "bg-emerald-100 text-emerald-800 border border-emerald-200",
+  "On Hold": "bg-amber-100 text-amber-800 border border-amber-200",
+  Completed: "bg-slate-100 text-slate-600 border border-slate-200",
+};
+const TEAM_COLORS = {
+  AI: "bg-indigo-100 text-indigo-700",
+  ML: "bg-purple-100 text-purple-700",
+  DE: "bg-cyan-100 text-cyan-700",
+};
+
+// ============================================================
+// 3. HELPERS
+// ============================================================
+const trimStr   = (s) => (s || "").trim();
+const normEmail = (e) => trimStr(e).toLowerCase();
+
+function csvCell(v) {
+  const s = v == null ? "" : String(v);
+  if (/[,"\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+  return s;
+}
+
+// ============================================================
+// 4. VALIDATION
+// ============================================================
+function validatePerson(form, people, selfId = null) {
+  const errs = {};
+  if (!trimStr(form.name)) errs.name = "Name is required.";
+  const email = trimStr(form.email);
+  if (email) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+      errs.email = "Enter a valid email address.";
+    else {
+      const dup = people.find(p => p.id !== selfId && normEmail(p.email) === normEmail(email));
+      if (dup) errs.email = "This email is already used by another person.";
+    }
+  } else {
+    const nameLower = trimStr(form.name).toLowerCase();
+    const dup = people.find(p => p.id !== selfId && !trimStr(p.email) && trimStr(p.name).toLowerCase() === nameLower);
+    if (dup) errs.name = "A person with this name (and no email) already exists.";
+  }
+  if (!TEAMS.includes(form.team))      errs.team   = "Select a valid team.";
+  if (!STATUSES.includes(form.status)) errs.status = "Select a valid status.";
+  return errs;
+}
+
+function validateAssignment(form, assignments, selfId = null) {
+  const errs = {};
+  if (!form.personId)         errs.personId   = "Select a person.";
+  if (!trimStr(form.project)) errs.project    = "Project name is required.";
+  if (form.allocation !== "") {
+    const n = Number(form.allocation);
+    if (!Number.isFinite(n) || n < 0 || n > 100)
+      errs.allocation = "Allocation must be 0–100.";
+  }
+  const cl  = trimStr(form.client).toLowerCase();
+  const pr  = trimStr(form.project).toLowerCase();
+  const dup = assignments.find(a =>
+    a.id !== selfId &&
+    a.personId === Number(form.personId) &&
+    trimStr(a.client).toLowerCase() === cl &&
+    trimStr(a.project).toLowerCase() === pr
+  );
+  if (dup) errs.project = "This person already has an assignment for this client + project.";
+  if (form.startDate && !/^\d{4}-\d{2}-\d{2}$/.test(form.startDate)) errs.startDate = "Use YYYY-MM-DD.";
+  if (form.endDate   && !/^\d{4}-\d{2}-\d{2}$/.test(form.endDate))   errs.endDate   = "Use YYYY-MM-DD.";
+  if (form.startDate && form.endDate && form.endDate < form.startDate) errs.endDate   = "End must be on or after start.";
+  return errs;
+}
+
+// ============================================================
+// 5. FIELD MAPPING  (camelCase ↔ snake_case, "" ↔ NULL)
+// ============================================================
+const toDb = {
+  person(p) {
+    const row = {
+      name:    trimStr(p.name),
+      email:   trimStr(p.email),
+      role:    trimStr(p.role),
+      team:    p.team,
+      manager: trimStr(p.manager),
+      status:  p.status,
+    };
+    // Never send id on insert; include it only on update
+    if (p.id != null) row.id = p.id;
+    return row;
+  },
+  assignment(a) {
+    const row = {
+      person_id:      Number(a.personId),
+      client:         trimStr(a.client),
+      project:        trimStr(a.project),
+      project_status: a.projectStatus,
+      allocation:     a.allocation === "" ? null : Number(a.allocation),
+      start_date:     a.startDate || null,
+      end_date:       a.endDate   || null,
+    };
+    if (a.id != null) row.id = a.id;
+    return row;
+  },
+};
+
+const fromDb = {
+  person(row) {
+    return {
+      id:      row.id,
+      name:    row.name    || "",
+      email:   row.email   || "",
+      role:    row.role    || "",
+      team:    row.team,
+      manager: row.manager || "",
+      status:  row.status,
+    };
+  },
+  assignment(row) {
+    return {
+      id:            row.id,
+      personId:      row.person_id,
+      client:        row.client         || "",
+      project:       row.project,
+      projectStatus: row.project_status,
+      allocation:    row.allocation == null ? "" : String(row.allocation),
+      startDate:     row.start_date  || "",
+      endDate:       row.end_date    || "",
+    };
+  },
+};
+
+// ============================================================
+// 6. SUPABASE REPOSITORY
+// ============================================================
+function makeRepo(sb) {
+  return {
+    async loadAll() {
+      const [pRes, aRes] = await Promise.all([
+        sb.from("people").select("*").order("id"),
+        sb.from("assignments").select("*").order("id"),
+      ]);
+      if (pRes.error) throw pRes.error;
+      if (aRes.error) throw aRes.error;
+      return {
+        people:      (pRes.data || []).map(fromDb.person),
+        assignments: (aRes.data || []).map(fromDb.assignment),
+      };
+    },
+
+    async createPerson(form) {
+      const { data, error } = await sb.from("people")
+        .insert(toDb.person({ ...form, id: null }))
+        .select().single();
+      if (error) throw error;
+      return fromDb.person(data);
+    },
+
+    async updatePerson(form) {
+      const { id, ...fields } = toDb.person(form);
+      const { data, error } = await sb.from("people")
+        .update(fields).eq("id", form.id)
+        .select().single();
+      if (error) throw error;
+      return fromDb.person(data);
+    },
+
+    async deletePerson(id) {
+      const { error } = await sb.from("people").delete().eq("id", id);
+      if (error) throw error;
+    },
+
+    async createAssignment(form) {
+      const { data, error } = await sb.from("assignments")
+        .insert(toDb.assignment({ ...form, id: null }))
+        .select().single();
+      if (error) throw error;
+      return fromDb.assignment(data);
+    },
+
+    async updateAssignment(form) {
+      const { id, ...fields } = toDb.assignment(form);
+      const { data, error } = await sb.from("assignments")
+        .update(fields).eq("id", form.id)
+        .select().single();
+      if (error) throw error;
+      return fromDb.assignment(data);
+    },
+
+    async deleteAssignment(id) {
+      const { error } = await sb.from("assignments").delete().eq("id", id);
+      if (error) throw error;
+    },
+
+    async replaceAll(newPeople, newAssignments) {
+      // All-or-nothing CSV import: delete then re-insert
+      const { error: e1 } = await sb.from("assignments").delete().neq("id", 0);
+      if (e1) throw e1;
+      const { error: e2 } = await sb.from("people").delete().neq("id", 0);
+      if (e2) throw e2;
+
+      if (newPeople.length === 0) return { people: [], assignments: [] };
+
+      // Insert people; get back DB-assigned ids
+      const { data: insertedPeople, error: e3 } = await sb.from("people")
+        .insert(newPeople.map(p => toDb.person({ ...p, id: null })))
+        .select();
+      if (e3) throw e3;
+
+      // Map old client-side id → new DB id
+      const idMap = new Map();
+      for (let i = 0; i < newPeople.length; i++) {
+        idMap.set(newPeople[i].id, insertedPeople[i].id);
+      }
+
+      let insertedAssignments = [];
+      if (newAssignments.length > 0) {
+        const remapped = newAssignments.map(a => ({
+          ...a,
+          personId: idMap.get(a.personId),
+        })).filter(a => a.personId != null);
+
+        const { data: ia, error: e4 } = await sb.from("assignments")
+          .insert(remapped.map(a => toDb.assignment({ ...a, id: null })))
+          .select();
+        if (e4) throw e4;
+        insertedAssignments = ia || [];
+      }
+
+      return {
+        people:      (insertedPeople     || []).map(fromDb.person),
+        assignments: (insertedAssignments|| []).map(fromDb.assignment),
+      };
+    },
+  };
+}
+
+// ============================================================
+// 7. CSV IMPORT / EXPORT
+// ============================================================
+function exportCsv(people, assignments) {
+  const byPerson = new Map();
+  for (const a of assignments) {
+    if (!byPerson.has(a.personId)) byPerson.set(a.personId, []);
+    byPerson.get(a.personId).push(a);
+  }
+  const rows = ["Employee Name,Email,Role,Team,Manager,Person Status,Client,Project,Project Status,Allocation %,Start Date,End Date"];
+  for (const p of people) {
+    const asgns = byPerson.get(p.id) || [];
+    if (asgns.length === 0) {
+      rows.push([p.name, p.email, p.role, p.team, p.manager, p.status, "", "", "", "", "", ""].map(csvCell).join(","));
+    } else {
+      for (const a of asgns) {
+        rows.push([p.name, p.email, p.role, p.team, p.manager, p.status,
+          a.client, a.project, a.projectStatus, a.allocation, a.startDate, a.endDate
+        ].map(csvCell).join(","));
+      }
+    }
+  }
+  const blob = new Blob(["﻿" + rows.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+  const url  = URL.createObjectURL(blob);
+  const a    = document.createElement("a");
+  a.href = url; a.download = `resource-manager-${new Date().toISOString().slice(0,10)}.csv`; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function parseCsvImport(text) {
+  if (!Papa) throw new Error("PapaParse not loaded.");
+  const result = Papa.parse(text, { header: true, skipEmptyLines: true, transformHeader: h => h.trim() });
+  if (!result.data || result.data.length === 0) throw new Error("CSV file is empty or has no data rows.");
+
+  const aliases = {
+    name:          ["employee name", "name"],
+    email:         ["email"],
+    role:          ["role", "designation"],
+    team:          ["team"],
+    manager:       ["manager", "reporting manager"],
+    status:        ["person status", "status", "activity status"],
+    client:        ["client", "client name"],
+    project:       ["project", "project name"],
+    projectStatus: ["project status"],
+    allocation:    ["allocation %", "allocation", "allocation%"],
+    startDate:     ["start date", "startdate"],
+    endDate:       ["end date", "enddate"],
+  };
+
+  const rawHeaders = Object.keys(result.data[0] || {}).map(h => h.toLowerCase());
+  const colFor = {};
+  for (const [field, opts] of Object.entries(aliases)) {
+    const found = opts.find(o => rawHeaders.some(h => h === o));
+    if (found) colFor[field] = Object.keys(result.data[0]).find(h => h.trim().toLowerCase() === found);
+  }
+  if (!colFor.name) throw new Error("CSV must have an 'Employee Name' column.");
+
+  const getCell = (row, field) => trimStr(row[colFor[field]] || "");
+  const personMap = new Map();
+  const people = [], assignments = [];
+  let pId = 1, aId = 1;
+
+  for (const row of result.data) {
+    const name  = getCell(row, "name");
+    const email = getCell(row, "email");
+    if (!name) continue;
+    const key = email ? normEmail(email) : name.toLowerCase();
+    if (!personMap.has(key)) {
+      const rawTeam   = getCell(row, "team");
+      const rawStatus = getCell(row, "status");
+      const person = {
+        id:      pId++,
+        name, email,
+        role:    getCell(row, "role"),
+        team:    TEAMS.includes(rawTeam)      ? rawTeam    : "AI",
+        manager: getCell(row, "manager"),
+        status:  STATUSES.includes(rawStatus) ? rawStatus  : "Allocated",
+      };
+      people.push(person);
+      personMap.set(key, person);
+    }
+    const person  = personMap.get(key);
+    const project = getCell(row, "project");
+    if (project) {
+      const rawPS    = getCell(row, "projectStatus");
+      const rawAlloc = getCell(row, "allocation");
+      const allocNum = Number(rawAlloc);
+      const alloc    = rawAlloc !== "" && Number.isFinite(allocNum) && allocNum >= 0 && allocNum <= 100
+                       ? String(allocNum) : "";
+      assignments.push({
+        id: aId++, personId: person.id,
+        client:        getCell(row, "client"),
+        project,
+        projectStatus: PROJECT_STATUSES.includes(rawPS) ? rawPS : "Active",
+        allocation:    alloc,
+        startDate:     getCell(row, "startDate"),
+        endDate:       getCell(row, "endDate"),
+      });
+    }
+  }
+  if (people.length === 0) throw new Error("No valid people found in the CSV.");
+  return { people, assignments };
+}
+
+// ============================================================
+// 8. ICON COMPONENT
+// ============================================================
+const ICON_PATHS = {
+  users:     "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2 M9 7a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M23 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75",
+  user:      "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M12 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8",
+  briefcase: "M20 7H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2z M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2",
+  layout:    "M3 3h7v9H3z M14 3h7v5h-7z M14 12h7v9h-7z M3 16h7v5H3z",
+  folder:    "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z",
+  plus:      "M12 5v14 M5 12h14",
+  edit:      "M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7 M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z",
+  trash:     "M3 6h18 M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6 M10 11v6 M14 11v6 M9 6V4h6v2",
+  download:  "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3",
+  upload:    "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M17 8l-5-5-5 5 M12 3v12",
+  search:    "M11 17.25a6.25 6.25 0 1 1 0-12.5 6.25 6.25 0 0 1 0 12.5z M16 16l4.5 4.5",
+  x:         "M18 6L6 18 M6 6l12 12",
+  alert:     "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z M12 9v4 M12 17h.01",
+  info:      "M12 22c5.52 0 10-4.48 10-10S17.52 2 12 2 2 6.48 2 12s4.48 10 10 10z M12 16v-4 M12 8h.01",
+  logout:    "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4 M16 17l5-5-5-5 M21 12H9",
+  chevron_r: "M9 18l6-6-6-6",
+  chevron_d: "M6 9l6 6 6-6",
+  key:       "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4",
+  database:  "M12 2C8.13 2 5 3.79 5 6v12c0 2.21 3.13 4 7 4s7-1.79 7-4V6c0-2.21-3.13-4-7-4z M5 12c0 2.21 3.13 4 7 4s7-1.79 7-4 M5 6c0 2.21 3.13 4 7 4s7-1.79 7-4",
+};
+
+function Icon({ name, size = 16, className = "" }) {
+  const paths = (ICON_PATHS[name] || "").split(" M ").filter(Boolean).map((p, i) => (
+    <path key={i} d={i === 0 ? p : "M " + p} />
+  ));
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
+         stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+         strokeLinejoin="round" className={className}>
+      {paths}
+    </svg>
+  );
+}
+
+// ============================================================
+// 9. SHARED UI PRIMITIVES
+// ============================================================
+function Badge({ label, colorClass }) {
+  return <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${colorClass}`}>{label}</span>;
+}
+
+function Modal({ title, onClose, children, wide = false }) {
+  useEffect(() => {
+    const h = (e) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [onClose]);
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop"
+         style={{ background: "rgba(15,23,42,0.45)" }}
+         onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className={`bg-white rounded-xl shadow-2xl w-full modal-panel ${wide ? "max-w-2xl" : "max-w-lg"}`}>
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100">
+          <h2 className="text-base font-semibold text-slate-800">{title}</h2>
+          <button onClick={onClose} className="text-slate-400 hover:text-slate-600"><Icon name="x" size={18} /></button>
+        </div>
+        <div className="px-6 py-5">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+function ConfirmModal({ label, onYes, onNo }) {
+  return (
+    <Modal title="Confirm" onClose={onNo}>
+      <p className="text-sm text-slate-600 mb-6">{label}</p>
+      <div className="flex justify-end gap-3">
+        <button onClick={onNo} className="px-4 py-2 text-sm font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg">Cancel</button>
+        <button onClick={onYes} className="px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg">Confirm</button>
+      </div>
+    </Modal>
+  );
+}
+
+function FieldError({ msg }) {
+  if (!msg) return null;
+  return <p className="mt-1 text-xs text-red-600">{msg}</p>;
+}
+
+function FormField({ label, required, children, error, hint }) {
+  return (
+    <div>
+      <label className="block text-xs font-medium text-slate-700 mb-1">
+        {label}{required && <span className="text-red-500 ml-0.5">*</span>}
+      </label>
+      {children}
+      {hint && !error && <p className="mt-1 text-xs text-slate-400">{hint}</p>}
+      <FieldError msg={error} />
+    </div>
+  );
+}
+
+const inputCls = (err) =>
+  `w-full px-3 py-2 text-sm border rounded-lg outline-none transition-colors ${
+    err ? "border-red-400 bg-red-50 focus:ring-2 focus:ring-red-200"
+        : "border-slate-200 focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+  }`;
+
+function TextInput({ value, onChange, placeholder, error, type = "text", disabled }) {
+  return <input type={type} value={value} onChange={e => onChange(e.target.value)}
+    placeholder={placeholder} disabled={disabled} className={inputCls(error)} />;
+}
+
+function SelectInput({ value, onChange, options, error, placeholder }) {
+  return (
+    <select value={value} onChange={e => onChange(e.target.value)} className={inputCls(error)}>
+      {placeholder && <option value="">{placeholder}</option>}
+      {options.map(o => <option key={o} value={o}>{o}</option>)}
+    </select>
+  );
+}
+
+function Spinner({ size = "md" }) {
+  const sz = size === "sm" ? "w-4 h-4 border-2" : "w-8 h-8 border-4";
+  return <div className={`${sz} border-indigo-200 border-t-indigo-600 rounded-full animate-spin`} />;
+}
+
+function EmptyState({ icon, title, subtitle, action }) {
+  return (
+    <div className="flex flex-col items-center justify-center py-16 text-center">
+      <div className="w-12 h-12 rounded-full bg-slate-100 flex items-center justify-center mb-3 text-slate-400">
+        <Icon name={icon} size={22} />
+      </div>
+      <p className="text-sm font-medium text-slate-600">{title}</p>
+      {subtitle && <p className="text-xs text-slate-400 mt-1">{subtitle}</p>}
+      {action && <div className="mt-4">{action}</div>}
+    </div>
+  );
+}
+
+// ============================================================
+// 10. SETUP SCREEN
+// ============================================================
+function SetupScreen({ onSave }) {
+  const [url,     setUrl    ] = useState("");
+  const [anonKey, setAnonKey] = useState("");
+  const [err,     setErr    ] = useState("");
+
+  function handleSave(e) {
+    e.preventDefault();
+    if (!url.trim() || !anonKey.trim()) { setErr("Both fields are required."); return; }
+    if (!url.startsWith("https://")) { setErr("URL must start with https://"); return; }
+    onSave({ url: url.trim(), anonKey: anonKey.trim() });
+  }
+
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
+      <div className="bg-white rounded-2xl shadow-lg border border-slate-100 w-full max-w-md p-8">
+        <div className="flex items-center gap-3 mb-6">
+          <div className="w-10 h-10 bg-indigo-600 rounded-xl flex items-center justify-center">
+            <Icon name="database" size={20} className="text-white" />
+          </div>
+          <div>
+            <h1 className="text-lg font-semibold text-slate-800">Connect to Supabase</h1>
+            <p className="text-xs text-slate-400">One-time setup — saved in your browser</p>
+          </div>
+        </div>
+
+        <div className="bg-indigo-50 rounded-lg p-4 mb-6 text-xs text-indigo-700 space-y-1">
+          <p className="font-semibold">Before you start:</p>
+          <p>1. Create a project at <strong>supabase.com</strong></p>
+          <p>2. Open the SQL Editor and run <strong>supabase_setup.sql</strong></p>
+          <p>3. Go to Project Settings → API to find your URL and anon key</p>
+        </div>
+
+        <form onSubmit={handleSave} className="space-y-4">
+          <FormField label="Project URL" required>
+            <TextInput value={url} onChange={setUrl} placeholder="https://xxxx.supabase.co" />
+          </FormField>
+          <FormField label="Anon / Public Key" required>
+            <TextInput value={anonKey} onChange={setAnonKey} placeholder="eyJhbGci..." type="password" />
+          </FormField>
+          {err && <p className="text-xs text-red-600">{err}</p>}
+          <button type="submit"
+            className="w-full py-2.5 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition-colors">
+            Connect
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// 11. LOGIN SCREEN
+// ============================================================
+function LoginScreen({ sb, onLogin, onReconfigure }) {
+  const [email,    setEmail   ] = useState("");
+  const [password, setPassword] = useState("");
+  const [loading,  setLoading ] = useState(false);
+  const [err,      setErr     ] = useState("");
+
+  async function handleLogin(e) {
+    e.preventDefault();
+    setErr(""); setLoading(true);
+    try {
+      const { error } = await sb.auth.signInWithPassword({ email, password });
+      if (error) throw error;
+      onLogin();
+    } catch (e) {
+      setErr(e.message || "Login failed.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
+      <div className="bg-white rounded-2xl shadow-lg border border-slate-100 w-full max-w-sm p-8">
+        <div className="flex items-center gap-3 mb-7">
+          <div className="w-10 h-10 bg-indigo-600 rounded-xl flex items-center justify-center">
+            <Icon name="users" size={20} className="text-white" />
+          </div>
+          <div>
+            <h1 className="text-lg font-semibold text-slate-800">Resource Manager</h1>
+          
+          </div>
+        </div>
+
+        <form onSubmit={handleLogin} className="space-y-4">
+          <FormField label="Email" required>
+            <TextInput value={email} onChange={setEmail} placeholder="you@example.in" type="email" />
+          </FormField>
+          <FormField label="Password" required>
+            <TextInput value={password} onChange={setPassword} placeholder="••••••••" type="password" />
+          </FormField>
+          {err && (
+            <div className="flex items-start gap-2 bg-red-50 border border-red-200 rounded-lg px-3 py-2.5 text-xs text-red-700">
+              <Icon name="alert" size={13} className="mt-0.5 flex-shrink-0" />{err}
+            </div>
+          )}
+          <button type="submit" disabled={loading}
+            className="w-full py-2.5 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-lg transition-colors flex items-center justify-center gap-2">
+            {loading ? <Spinner size="sm" /> : null}
+            {loading ? "Signing in…" : "Sign In"}
+          </button>
+        </form>
+
+        <button onClick={onReconfigure}
+          className="mt-5 w-full text-xs text-slate-400 hover:text-slate-600 text-center transition-colors">
+          Change Supabase connection
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// 12. PERSON MODAL
+// ============================================================
+function PersonModal({ person, people, onSave, onClose, saving }) {
+  const isNew = person === "new";
+  const init  = isNew ? { name:"", email:"", role:"", team:"AI", manager:"", status:"Allocated" } : { ...person };
+  const [form, setForm] = useState(init);
+  const [errs, setErrs] = useState({});
+  const set = (f) => (v) => setForm(p => ({ ...p, [f]: v }));
+
+  function handleSubmit(e) {
+    e.preventDefault();
+    const selfId = isNew ? null : person.id;
+    const errors = validatePerson(form, people, selfId);
+    if (Object.keys(errors).length) { setErrs(errors); return; }
+    onSave(form);
+  }
+
+  return (
+    <Modal title={isNew ? "Add Person" : "Edit Person"} onClose={onClose}>
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <div className="grid grid-cols-2 gap-4">
+          <FormField label="Name" required error={errs.name}>
+            <TextInput value={form.name} onChange={set("name")} placeholder="Full name" error={errs.name} />
+          </FormField>
+          <FormField label="Email" error={errs.email}>
+            <TextInput value={form.email} onChange={set("email")} placeholder="name@company.com" error={errs.email} />
+          </FormField>
+          <FormField label="Role">
+            <TextInput value={form.role} onChange={set("role")} placeholder="e.g. ML Engineer" />
+          </FormField>
+          <FormField label="Manager">
+            <TextInput value={form.manager} onChange={set("manager")} placeholder="Reporting manager" />
+          </FormField>
+          <FormField label="Team" required error={errs.team}>
+            <SelectInput value={form.team} onChange={set("team")} options={TEAMS} error={errs.team} />
+          </FormField>
+          <FormField label="Status" required error={errs.status}>
+            <SelectInput value={form.status} onChange={set("status")} options={STATUSES} error={errs.status} />
+          </FormField>
+        </div>
+        <div className="flex justify-end gap-3 pt-2">
+          <button type="button" onClick={onClose}
+            className="px-4 py-2 text-sm font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg">Cancel</button>
+          <button type="submit" disabled={saving}
+            className="px-4 py-2 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-lg flex items-center gap-2">
+            {saving && <Spinner size="sm" />}
+            {isNew ? "Add Person" : "Save Changes"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+// ============================================================
+// 13. ASSIGNMENT MODAL
+// ============================================================
+function AssignmentModal({ assignment, people, assignments, onSave, onClose, saving }) {
+  const isNew = assignment === "new";
+  const init  = isNew
+    ? { personId: people[0]?.id || "", client:"", project:"", projectStatus:"Active", allocation:"", startDate:"", endDate:"" }
+    : { ...assignment };
+  const [form, setForm] = useState(init);
+  const [errs, setErrs] = useState({});
+  const set = (f) => (v) => setForm(p => ({ ...p, [f]: v }));
+
+  function handleSubmit(e) {
+    e.preventDefault();
+    const selfId  = isNew ? null : assignment.id;
+    const cleaned = { ...form, personId: Number(form.personId) };
+    const errors  = validateAssignment(cleaned, assignments, selfId);
+    if (Object.keys(errors).length) { setErrs(errors); return; }
+    const alloc = cleaned.allocation !== "" ? String(Number(cleaned.allocation)) : "";
+    onSave({ ...cleaned, allocation: alloc });
+  }
+
+  return (
+    <Modal title={isNew ? "Add Assignment" : "Edit Assignment"} onClose={onClose} wide>
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <FormField label="Person" required error={errs.personId}>
+          <select value={form.personId} onChange={e => set("personId")(e.target.value)} className={inputCls(errs.personId)}>
+            <option value="">— select person —</option>
+            {people.map(p => <option key={p.id} value={p.id}>{p.name} ({p.team})</option>)}
+          </select>
+        </FormField>
+        <div className="grid grid-cols-2 gap-4">
+          <FormField label="Client">
+            <TextInput value={form.client} onChange={set("client")} placeholder="Client name" />
+          </FormField>
+          <FormField label="Project" required error={errs.project}>
+            <TextInput value={form.project} onChange={set("project")} placeholder="Project name" error={errs.project} />
+          </FormField>
+          <FormField label="Project Status" required>
+            <SelectInput value={form.projectStatus} onChange={set("projectStatus")} options={PROJECT_STATUSES} />
+          </FormField>
+          <FormField label="Allocation %" error={errs.allocation} hint="Leave blank if not specified">
+            <TextInput value={form.allocation} onChange={set("allocation")} placeholder="e.g. 100" error={errs.allocation} />
+          </FormField>
+          <FormField label="Start Date" error={errs.startDate} hint="YYYY-MM-DD">
+            <TextInput value={form.startDate} onChange={set("startDate")} placeholder="2025-01-01" error={errs.startDate} />
+          </FormField>
+          <FormField label="End Date" error={errs.endDate} hint="Leave blank if ongoing">
+            <TextInput value={form.endDate} onChange={set("endDate")} placeholder="2025-12-31" error={errs.endDate} />
+          </FormField>
+        </div>
+        <div className="flex justify-end gap-3 pt-2">
+          <button type="button" onClick={onClose}
+            className="px-4 py-2 text-sm font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg">Cancel</button>
+          <button type="submit" disabled={saving}
+            className="px-4 py-2 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 rounded-lg flex items-center gap-2">
+            {saving && <Spinner size="sm" />}
+            {isNew ? "Add Assignment" : "Save Changes"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+// ============================================================
+// 14. DASHBOARD
+// ============================================================
+function StatCard({ label, value, color = "text-indigo-600" }) {
+  return (
+    <div className="bg-white rounded-xl border border-slate-100 shadow-sm p-5">
+      <p className="text-xs font-medium text-slate-500 uppercase tracking-wider">{label}</p>
+      <p className={`text-3xl font-bold mt-1 ${color}`}>{value}</p>
+    </div>
+  );
+}
+
+function Dashboard({ people, assignments, peopleById, metrics, clientProjects, freeResources, overAllocated, onAddPerson, onAddAssignment }) {
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-3 gap-4">
+        <StatCard label="Total People" value={metrics.total}                  color="text-slate-800" />
+        <StatCard label="Allocated"    value={metrics.counts.Allocated || 0} color="text-blue-600" />
+        <StatCard label="Free"         value={metrics.counts.Free      || 0} color="text-emerald-600" />
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* Client → Project → People */}
+        <div className="lg:col-span-2 bg-white rounded-xl border border-slate-100 shadow-sm">
+          <div className="px-5 py-4 border-b border-slate-50 flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-slate-700">Client → Project → People</h3>
+            <span className="text-xs text-slate-400">{clientProjects.length} project{clientProjects.length !== 1 ? "s" : ""}</span>
+          </div>
+          <div className="divide-y divide-slate-50 max-h-80 overflow-y-auto scrollbar-thin">
+            {clientProjects.length === 0 && (
+              <EmptyState icon="briefcase" title="No assignments yet"
+                action={<button onClick={onAddAssignment} className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg">Add Assignment</button>} />
+            )}
+            {clientProjects.map(cp => (
+              <div key={cp.key} className="px-5 py-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {cp.client && <span className="text-xs font-semibold text-slate-500 uppercase tracking-wide">{cp.client}</span>}
+                      {cp.client && <Icon name="chevron_r" size={12} className="text-slate-300" />}
+                      <span className="text-sm font-medium text-slate-800">{cp.project}</span>
+                      <Badge label={cp.projectStatus} colorClass={PROJECT_STATUS_COLORS[cp.projectStatus] || ""} />
+                    </div>
+                    <p className="text-xs text-slate-500 mt-1">
+                      {cp.names.length > 0 ? cp.names.join(", ") : <span className="italic text-slate-400">—</span>}
+                    </p>
+                  </div>
+                  <span className="flex-shrink-0 text-xs font-medium text-slate-500 bg-slate-50 border border-slate-200 rounded-full px-2 py-0.5">
+                    {cp.count} {cp.count === 1 ? "person" : "people"}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-4">
+          {/* Free capacity */}
+          <div className="bg-white rounded-xl border border-slate-100 shadow-sm">
+            <div className="px-5 py-4 border-b border-slate-50">
+              <h3 className="text-sm font-semibold text-slate-700">Available Capacity</h3>
+            </div>
+            <div className="divide-y divide-slate-50 max-h-48 overflow-y-auto scrollbar-thin">
+              {freeResources.length === 0
+                ? <p className="px-5 py-4 text-xs text-slate-400 italic">No free capacity right now.</p>
+                : freeResources.map(p => (
+                  <div key={p.id} className="px-5 py-2.5 flex items-center justify-between">
+                    <div>
+                      <p className="text-sm font-medium text-slate-700">{p.name}</p>
+                      <p className="text-xs text-slate-400">{p.role}</p>
+                    </div>
+                    <Badge label={p.status} colorClass={STATUS_COLORS[p.status] || ""} />
+                  </div>
+                ))
+              }
+            </div>
+          </div>
+
+          {/* Over-allocation */}
+          {overAllocated.length > 0 && (
+            <div className="bg-red-50 rounded-xl border border-red-200">
+              <div className="px-5 py-4 border-b border-red-100">
+                <h3 className="text-sm font-semibold text-red-700 flex items-center gap-1.5">
+                  <Icon name="alert" size={14} /> Over-Allocated
+                </h3>
+              </div>
+              <div className="divide-y divide-red-100 max-h-40 overflow-y-auto scrollbar-thin">
+                {overAllocated.map(o => (
+                  <div key={o.personId} className="px-5 py-2.5 flex items-center justify-between">
+                    <p className="text-sm font-medium text-slate-700">{o.name}</p>
+                    <span className="text-xs font-semibold text-red-700">{o.total}%</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Team breakdown */}
+      <div className="bg-white rounded-xl border border-slate-100 shadow-sm">
+        <div className="px-5 py-4 border-b border-slate-50">
+          <h3 className="text-sm font-semibold text-slate-700">Team Breakdown</h3>
+        </div>
+        <div className="overflow-x-auto scrollbar-thin">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-slate-100">
+                <th className="px-5 py-3 text-left text-xs font-medium text-slate-500">Team</th>
+                <th className="px-4 py-3 text-center text-xs font-medium text-slate-500">Total</th>
+                {STATUSES.map(s => <th key={s} className="px-4 py-3 text-center text-xs font-medium text-slate-500">{s}</th>)}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-50">
+              {Object.entries(metrics.teamMap).map(([team, data]) => (
+                <tr key={team} className="hover:bg-slate-50/50">
+                  <td className="px-5 py-3"><Badge label={team} colorClass={TEAM_COLORS[team] || "bg-slate-100 text-slate-600"} /></td>
+                  <td className="px-4 py-3 text-center font-semibold text-slate-700">{data.total}</td>
+                  {STATUSES.map(s => <td key={s} className="px-4 py-3 text-center text-slate-500">{data[s] || 0}</td>)}
+                </tr>
+              ))}
+              {Object.keys(metrics.teamMap).length === 0 && (
+                <tr><td colSpan={2 + STATUSES.length} className="px-5 py-8 text-center text-xs text-slate-400 italic">No people added yet.</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// 15. PEOPLE TAB
+// ============================================================
+function PeopleTab({ people, filteredPeople, assignmentsByPerson, query, teamFilter, statusFilter,
+                     onQueryChange, onTeamChange, onStatusChange, onAdd, onEdit, onDelete }) {
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-48">
+          <Icon name="search" size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+          <input value={query} onChange={e => onQueryChange(e.target.value)}
+            placeholder="Search by name, role, email, manager…"
+            className="w-full pl-8 pr-3 py-2 text-sm border border-slate-200 rounded-lg outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" />
+        </div>
+        <select value={teamFilter} onChange={e => onTeamChange(e.target.value)}
+          className="px-3 py-2 text-sm border border-slate-200 rounded-lg outline-none focus:border-indigo-400 bg-white">
+          <option value="All">All Teams</option>
+          {TEAMS.map(t => <option key={t} value={t}>{t}</option>)}
+        </select>
+        <select value={statusFilter} onChange={e => onStatusChange(e.target.value)}
+          className="px-3 py-2 text-sm border border-slate-200 rounded-lg outline-none focus:border-indigo-400 bg-white">
+          <option value="All">All Statuses</option>
+          {STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
+        </select>
+        <button onClick={onAdd}
+          className="flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg whitespace-nowrap">
+          <Icon name="plus" size={14} /> Add Person
+        </button>
+      </div>
+      <p className="text-xs text-slate-400">Showing {filteredPeople.length} of {people.length} {people.length === 1 ? "person" : "people"}</p>
+      <div className="bg-white rounded-xl border border-slate-100 shadow-sm overflow-hidden">
+        <div className="overflow-x-auto scrollbar-thin">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-slate-100 bg-slate-50/60">
+                <th className="px-5 py-3 text-left text-xs font-medium text-slate-500">Name</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-slate-500">Role</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-slate-500">Team</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-slate-500">Manager</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-slate-500">Status</th>
+                <th className="px-4 py-3 text-center text-xs font-medium text-slate-500">Assignments</th>
+                <th className="px-4 py-3 text-right text-xs font-medium text-slate-500">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-50">
+              {filteredPeople.length === 0 && (
+                <tr><td colSpan={7} className="py-12 text-center">
+                  <EmptyState icon="users" title="No people found"
+                    subtitle={people.length === 0 ? "Add your first team member" : "Try adjusting your filters"}
+                    action={people.length === 0 ? <button onClick={onAdd} className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg">Add Person</button> : null} />
+                </td></tr>
+              )}
+              {filteredPeople.map(p => (
+                <tr key={p.id} className="hover:bg-slate-50/60 transition-colors">
+                  <td className="px-5 py-3">
+                    <p className="font-medium text-slate-800">{p.name}</p>
+                    {p.email && <p className="text-xs text-slate-400">{p.email}</p>}
+                  </td>
+                  <td className="px-4 py-3 text-slate-600">{p.role || <span className="italic text-slate-300">—</span>}</td>
+                  <td className="px-4 py-3"><Badge label={p.team} colorClass={TEAM_COLORS[p.team] || ""} /></td>
+                  <td className="px-4 py-3 text-slate-600">{p.manager || <span className="italic text-slate-300">—</span>}</td>
+                  <td className="px-4 py-3"><Badge label={p.status} colorClass={STATUS_COLORS[p.status] || ""} /></td>
+                  <td className="px-4 py-3 text-center">
+                    <span className="text-xs font-medium text-slate-500 bg-slate-100 border border-slate-200 rounded-full px-2 py-0.5">
+                      {(assignmentsByPerson.get(p.id) || []).length}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 text-right">
+                    <div className="flex items-center justify-end gap-1">
+                      <button onClick={() => onEdit(p)} className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-md"><Icon name="edit" size={14} /></button>
+                      <button onClick={() => onDelete(p)} className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md"><Icon name="trash" size={14} /></button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// 16. ASSIGNMENTS TAB
+// ============================================================
+function AssignmentsTab({ assignments, people, peopleById, onAdd, onEdit, onDelete }) {
+  const [query,   setQuery  ] = useState("");
+  const [statusF, setStatusF] = useState("All");
+
+  const filtered = useMemo(() => {
+    let list = assignments;
+    if (statusF !== "All") list = list.filter(a => a.projectStatus === statusF);
+    if (query.trim()) {
+      const q = query.toLowerCase();
+      list = list.filter(a => {
+        const p = peopleById.get(a.personId);
+        return (p?.name || "").toLowerCase().includes(q) ||
+               a.client.toLowerCase().includes(q) ||
+               a.project.toLowerCase().includes(q);
+      });
+    }
+    return list;
+  }, [assignments, query, statusF, peopleById]);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-48">
+          <Icon name="search" size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+          <input value={query} onChange={e => setQuery(e.target.value)}
+            placeholder="Search by person, client, or project…"
+            className="w-full pl-8 pr-3 py-2 text-sm border border-slate-200 rounded-lg outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" />
+        </div>
+        <select value={statusF} onChange={e => setStatusF(e.target.value)}
+          className="px-3 py-2 text-sm border border-slate-200 rounded-lg outline-none focus:border-indigo-400 bg-white">
+          <option value="All">All Statuses</option>
+          {PROJECT_STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
+        </select>
+        <button onClick={onAdd}
+          className="flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg whitespace-nowrap">
+          <Icon name="plus" size={14} /> Add Assignment
+        </button>
+      </div>
+      <p className="text-xs text-slate-400">Showing {filtered.length} of {assignments.length} assignment{assignments.length !== 1 ? "s" : ""}</p>
+      <div className="bg-white rounded-xl border border-slate-100 shadow-sm overflow-hidden">
+        <div className="overflow-x-auto scrollbar-thin">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-slate-100 bg-slate-50/60">
+                <th className="px-5 py-3 text-left text-xs font-medium text-slate-500">Person</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-slate-500">Client</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-slate-500">Project</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-slate-500">Status</th>
+                <th className="px-4 py-3 text-center text-xs font-medium text-slate-500">Alloc %</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-slate-500">Dates</th>
+                <th className="px-4 py-3 text-right text-xs font-medium text-slate-500">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-50">
+              {filtered.length === 0 && (
+                <tr><td colSpan={7} className="py-12 text-center">
+                  <EmptyState icon="briefcase" title="No assignments found"
+                    action={assignments.length === 0 ? <button onClick={onAdd} className="px-3 py-1.5 text-xs font-medium text-white bg-indigo-600 rounded-lg">Add Assignment</button> : null} />
+                </td></tr>
+              )}
+              {filtered.map(a => {
+                const p = peopleById.get(a.personId);
+                return (
+                  <tr key={a.id} className="hover:bg-slate-50/60 transition-colors">
+                    <td className="px-5 py-3">
+                      <p className="font-medium text-slate-800">{p?.name || <span className="italic text-slate-400">Unknown</span>}</p>
+                      {p && <p className="text-xs text-slate-400">{p.team}</p>}
+                    </td>
+                    <td className="px-4 py-3 text-slate-600">{a.client || <span className="italic text-slate-300">—</span>}</td>
+                    <td className="px-4 py-3 font-medium text-slate-700">{a.project}</td>
+                    <td className="px-4 py-3"><Badge label={a.projectStatus} colorClass={PROJECT_STATUS_COLORS[a.projectStatus] || ""} /></td>
+                    <td className="px-4 py-3 text-center text-slate-600">
+                      {a.allocation !== "" ? `${a.allocation}%` : <span className="italic text-slate-300">—</span>}
+                    </td>
+                    <td className="px-4 py-3 text-xs text-slate-500">
+                      {a.startDate || a.endDate ? `${a.startDate || "open"} → ${a.endDate || "ongoing"}` : <span className="italic text-slate-300">—</span>}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <div className="flex items-center justify-end gap-1">
+                        <button onClick={() => onEdit(a)} className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-md"><Icon name="edit" size={14} /></button>
+                        <button onClick={() => onDelete(a)} className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md"><Icon name="trash" size={14} /></button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// 17. PROJECTS TAB
+// ============================================================
+function ProjectsTab({ clientProjects, peopleById }) {
+  const [expanded, setExpanded] = useState(new Set());
+  const toggle = (key) => setExpanded(s => { const n = new Set(s); n.has(key) ? n.delete(key) : n.add(key); return n; });
+
+  const byClient = useMemo(() => {
+    const map = new Map();
+    for (const cp of clientProjects) {
+      const cl = cp.client || "(No Client)";
+      if (!map.has(cl)) map.set(cl, []);
+      map.get(cl).push(cp);
+    }
+    return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
+  }, [clientProjects]);
+
+  if (clientProjects.length === 0) return <EmptyState icon="folder" title="No projects yet" subtitle="Add assignments to see the project view" />;
+
+  return (
+    <div className="space-y-4">
+      <p className="text-xs text-slate-400">{clientProjects.length} project{clientProjects.length !== 1 ? "s" : ""} across {byClient.length} client{byClient.length !== 1 ? "s" : ""}</p>
+      {byClient.map(([client, projects]) => (
+        <div key={client} className="bg-white rounded-xl border border-slate-100 shadow-sm overflow-hidden">
+          <div className="px-5 py-3.5 bg-slate-50/60 border-b border-slate-100">
+            <h3 className="text-sm font-semibold text-slate-700">{client}</h3>
+          </div>
+          {projects.map(cp => {
+            const isOpen       = expanded.has(cp.key);
+            const personDetails = cp.assignments.map(a => ({ person: peopleById.get(a.personId), assignment: a })).filter(x => x.person);
+            return (
+              <div key={cp.key} className="border-b border-slate-50 last:border-0">
+                <button onClick={() => toggle(cp.key)}
+                  className="w-full px-5 py-3.5 flex items-center justify-between hover:bg-slate-50/50 text-left">
+                  <div className="flex items-center gap-3">
+                    <Icon name={isOpen ? "chevron_d" : "chevron_r"} size={14} className="text-slate-400" />
+                    <span className="text-sm font-medium text-slate-800">{cp.project}</span>
+                    <Badge label={cp.projectStatus} colorClass={PROJECT_STATUS_COLORS[cp.projectStatus] || ""} />
+                  </div>
+                  <span className="text-xs text-slate-500">{cp.count} {cp.count === 1 ? "person" : "people"}</span>
+                </button>
+                {isOpen && (
+                  <div className="px-5 pb-4">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="border-b border-slate-100">
+                          <th className="py-2 text-left text-xs font-medium text-slate-500 pr-4">Name</th>
+                          <th className="py-2 text-left text-xs font-medium text-slate-500 pr-4">Role</th>
+                          <th className="py-2 text-left text-xs font-medium text-slate-500 pr-4">Team</th>
+                          <th className="py-2 text-center text-xs font-medium text-slate-500 pr-4">Alloc %</th>
+                          <th className="py-2 text-left text-xs font-medium text-slate-500">Dates</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-50">
+                        {personDetails.map(({ person: p, assignment: a }) => (
+                          <tr key={a.id}>
+                            <td className="py-2.5 pr-4"><p className="font-medium text-slate-700">{p.name}</p><p className="text-xs text-slate-400">{p.email}</p></td>
+                            <td className="py-2.5 pr-4 text-slate-600 text-xs">{p.role || "—"}</td>
+                            <td className="py-2.5 pr-4"><Badge label={p.team} colorClass={TEAM_COLORS[p.team] || ""} /></td>
+                            <td className="py-2.5 pr-4 text-center text-slate-600 text-xs">{a.allocation !== "" ? `${a.allocation}%` : "—"}</td>
+                            <td className="py-2.5 text-xs text-slate-500">{a.startDate || a.endDate ? `${a.startDate || "open"} → ${a.endDate || "ongoing"}` : "—"}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ============================================================
+// 18. MAIN APP (after login)
+// ============================================================
+const TABS = [
+  { id: "dashboard",   label: "Dashboard",   icon: "layout"    },
+  { id: "people",      label: "People",      icon: "users"     },
+  { id: "assignments", label: "Assignments", icon: "briefcase" },
+  { id: "projects",    label: "Projects",    icon: "folder"    },
+];
+
+function MainApp({ sb, user, onSignOut }) {
+  const repo = useMemo(() => makeRepo(sb), [sb]);
+
+  const [people,       setPeople      ] = useState([]);
+  const [assignments,  setAssignments ] = useState([]);
+  const [dataLoaded,   setDataLoaded  ] = useState(false);
+  const [loadError,    setLoadError   ] = useState(null);  // initial load failure
+  const [opError,      setOpError     ] = useState(null);  // mutation failures
+  const [saving,       setSaving      ] = useState(false);
+
+  const [tab,          setTab         ] = useState("dashboard");
+  const [query,        setQuery       ] = useState("");
+  const [teamFilter,   setTeamFilter  ] = useState("All");
+  const [statusFilter, setStatusFilter] = useState("All");
+  const [editPerson,   setEditPerson  ] = useState(null);
+  const [editAssign,   setEditAssign  ] = useState(null);
+  const [confirm,      setConfirm     ] = useState(null);
+
+  const importRef = useRef(null);
+
+  // Load all data on mount
+  useEffect(() => {
+    setLoadError(null);
+    repo.loadAll()
+      .then(({ people, assignments }) => {
+        setPeople(people);
+        setAssignments(assignments);
+        setDataLoaded(true);
+      })
+      .catch(e => {
+        // Build a readable message from the Supabase error shape
+        const msg  = e?.message  || String(e);
+        const code = e?.code     ? ` (${e.code})` : "";
+        const hint = e?.hint     ? ` — Hint: ${e.hint}` : "";
+        const det  = e?.details  ? ` — ${e.details}` : "";
+        setLoadError(msg + code + hint + det);
+      });
+  }, [repo]);
+
+  // ── Derived ────────────────────────────────────────────────
+  const peopleById = useMemo(() => new Map(people.map(p => [p.id, p])), [people]);
+
+  const metrics = useMemo(() => {
+    const counts = {}, teamMap = {};
+    for (const p of people) {
+      counts[p.status] = (counts[p.status] || 0) + 1;
+      if (!teamMap[p.team]) teamMap[p.team] = { total: 0 };
+      teamMap[p.team].total += 1;
+      teamMap[p.team][p.status] = (teamMap[p.team][p.status] || 0) + 1;
+    }
+    return { total: people.length, counts, teamMap };
+  }, [people]);
+
+  const assignmentsByPerson = useMemo(() => {
+    const map = new Map();
+    for (const a of assignments) {
+      if (!map.has(a.personId)) map.set(a.personId, []);
+      map.get(a.personId).push(a);
+    }
+    return map;
+  }, [assignments]);
+
+  const clientProjects = useMemo(() => {
+    const map = new Map();
+    for (const a of assignments) {
+      const key = `${(a.client||"").toLowerCase()}|||${a.project.toLowerCase()}`;
+      if (!map.has(key)) map.set(key, { key, client: a.client, project: a.project, projectStatus: a.projectStatus, names: [], count: 0, assignments: [] });
+      const entry = map.get(key);
+      const person = peopleById.get(a.personId);
+      if (person && !entry.names.includes(person.name)) { entry.names.push(person.name); entry.count += 1; }
+      entry.assignments.push(a);
+    }
+    return [...map.values()].sort((a, b) => (a.client||"").localeCompare(b.client||"") || a.project.localeCompare(b.project));
+  }, [assignments, peopleById]);
+
+  const freeResources  = useMemo(() => people.filter(p => p.status === "Free"), [people]);
+
+  const overAllocated  = useMemo(() => {
+    const totals = new Map();
+    for (const a of assignments) {
+      if (a.allocation === "") continue;
+      const n = Number(a.allocation);
+      if (!Number.isFinite(n) || n <= 0) continue;
+      totals.set(a.personId, (totals.get(a.personId) || 0) + n);
+    }
+    return [...totals.entries()].filter(([, t]) => t > 100)
+      .map(([id, total]) => ({ personId: id, name: peopleById.get(id)?.name || "Unknown", total }))
+      .sort((a, b) => b.total - a.total);
+  }, [assignments, peopleById]);
+
+  const filteredPeople = useMemo(() => {
+    let list = people;
+    if (teamFilter !== "All")   list = list.filter(p => p.team === teamFilter);
+    if (statusFilter !== "All") list = list.filter(p => p.status === statusFilter);
+    if (query.trim()) {
+      const q = query.toLowerCase();
+      list = list.filter(p =>
+        p.name.toLowerCase().includes(q) || p.email.toLowerCase().includes(q) ||
+        p.role.toLowerCase().includes(q) || p.manager.toLowerCase().includes(q)
+      );
+    }
+    return list;
+  }, [people, query, teamFilter, statusFilter]);
+
+  // ── Mutation helpers ────────────────────────────────────────
+  async function withSave(fn) {
+    setSaving(true); setOpError(null);
+    try { await fn(); }
+    catch (e) { setOpError(e.message || "Operation failed."); }
+    finally   { setSaving(false); }
+  }
+
+  async function savePerson(form) {
+    await withSave(async () => {
+      if (form.id == null) {
+        const saved = await repo.createPerson(form);
+        setPeople(prev => [...prev, saved]);
+      } else {
+        const saved = await repo.updatePerson(form);
+        setPeople(prev => prev.map(p => p.id === saved.id ? saved : p));
+      }
+      setEditPerson(null);
+    });
+  }
+
+  function confirmDeletePerson(person) {
+    setConfirm({
+      label: `Delete ${person.name}? This also removes all their assignments.`,
+      onYes: async () => {
+        setConfirm(null);
+        await withSave(async () => {
+          await repo.deletePerson(person.id);
+          setPeople(prev => prev.filter(p => p.id !== person.id));
+          setAssignments(prev => prev.filter(a => a.personId !== person.id));
+        });
+      },
+    });
+  }
+
+  async function saveAssignment(form) {
+    await withSave(async () => {
+      if (form.id == null) {
+        const saved = await repo.createAssignment(form);
+        setAssignments(prev => [...prev, saved]);
+      } else {
+        const saved = await repo.updateAssignment(form);
+        setAssignments(prev => prev.map(a => a.id === saved.id ? saved : a));
+      }
+      setEditAssign(null);
+    });
+  }
+
+  function confirmDeleteAssignment(a) {
+    setConfirm({
+      label: `Remove the assignment of ${peopleById.get(a.personId)?.name || "this person"} to "${a.project}"?`,
+      onYes: async () => {
+        setConfirm(null);
+        await withSave(async () => {
+          await repo.deleteAssignment(a.id);
+          setAssignments(prev => prev.filter(x => x.id !== a.id));
+        });
+      },
+    });
+  }
+
+  function handleExport() { exportCsv(people, assignments); }
+
+  function handleImportFile(e) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const { people: np, assignments: na } = parseCsvImport(ev.target.result);
+        setConfirm({
+          label: `Replace all current data with ${np.length} ${np.length === 1 ? "person" : "people"} and ${na.length} assignment${na.length !== 1 ? "s" : ""}? This cannot be undone.`,
+          onYes: async () => {
+            setConfirm(null);
+            await withSave(async () => {
+              const { people: p, assignments: a } = await repo.replaceAll(np, na);
+              setPeople(p); setAssignments(a);
+            });
+          },
+        });
+      } catch (err) {
+        setOpError("Import failed: " + err.message);
+      }
+    };
+    reader.onerror = () => setOpError("Could not read the file.");
+    reader.readAsText(file);
+  }
+
+  if (!dataLoaded && !loadError) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center gap-3 text-slate-400">
+        <Spinner />
+        <p className="text-sm">Loading data…</p>
+      </div>
+    );
+  }
+
+  if (loadError) {
+    const isNoTable  = loadError.includes("does not exist") || loadError.includes("42P01");
+    const isAuthErr  = loadError.includes("permission denied") || loadError.includes("JWT") || loadError.includes("42501");
+    const isNetwork  = loadError.toLowerCase().includes("failed to fetch") || loadError.toLowerCase().includes("network");
+    const hint = isNoTable  ? "The database tables have not been created yet. Run supabase_setup.sql in your Supabase SQL Editor, then retry."
+               : isAuthErr  ? "Access was denied. Make sure you ran supabase_setup.sql (which sets up RLS policies) and that you are logged in with a valid account."
+               : isNetwork  ? "Could not reach Supabase. Check that your Project URL is correct (Settings → API) and that you have an internet connection."
+               : "Check that supabase_setup.sql has been run in your Supabase SQL Editor.";
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
+        <div className="bg-white rounded-2xl shadow-lg border border-red-200 w-full max-w-lg p-8">
+          <div className="flex items-center gap-3 mb-4">
+            <div className="w-10 h-10 bg-red-100 rounded-xl flex items-center justify-center">
+              <Icon name="alert" size={20} className="text-red-500" />
+            </div>
+            <h2 className="text-lg font-semibold text-red-700">Failed to load data</h2>
+          </div>
+          <div className="bg-red-50 border border-red-200 rounded-lg px-4 py-3 mb-4 text-xs font-mono text-red-700 break-all whitespace-pre-wrap">
+            {loadError}
+          </div>
+          <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-3 mb-6 text-xs text-amber-800">
+            {hint}
+          </div>
+          <div className="flex gap-3">
+            <button onClick={() => { setLoadError(null); setDataLoaded(false); repo.loadAll().then(({ people: p, assignments: a }) => { setPeople(p); setAssignments(a); setDataLoaded(true); }).catch(e => { const msg = e?.message || String(e); const code = e?.code ? ` (${e.code})` : ""; const hnt = e?.hint ? ` — Hint: ${e.hint}` : ""; setLoadError(msg + code + hnt); }); }}
+              className="flex-1 py-2.5 text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition-colors">
+              Retry
+            </button>
+            <button onClick={onSignOut}
+              className="flex-1 py-2.5 text-sm font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors">
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      {/* Error banner */}
+      {opError && (
+        <div className="bg-red-600 text-white px-4 py-2.5 flex items-center justify-between text-sm">
+          <span className="flex items-center gap-2"><Icon name="alert" size={14} />{opError}</span>
+          <button onClick={() => setOpError(null)}><Icon name="x" size={14} /></button>
+        </div>
+      )}
+
+      {/* Header */}
+      <header className="bg-white border-b border-slate-200 px-4 sm:px-6 py-0">
+        <div className="max-w-7xl mx-auto flex items-center justify-between h-14">
+          <div className="flex items-center gap-3">
+            <div className="w-7 h-7 bg-indigo-600 rounded-lg flex items-center justify-center">
+              <Icon name="users" size={14} className="text-white" />
+            </div>
+            <span className="font-semibold text-slate-800 text-sm">Resource Manager</span>
+            
+          </div>
+
+          {/* Tabs */}
+          <nav className="hidden sm:flex items-center gap-1">
+            {TABS.map(t => (
+              <button key={t.id} onClick={() => setTab(t.id)}
+                className={`flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium transition-colors ${
+                  tab === t.id ? "bg-indigo-50 text-indigo-700" : "text-slate-500 hover:text-slate-700 hover:bg-slate-50"
+                }`}>
+                <Icon name={t.icon} size={13} />{t.label}
+              </button>
+            ))}
+          </nav>
+
+          {/* Actions */}
+          <div className="flex items-center gap-2">
+            <input ref={importRef} type="file" accept=".csv" onChange={handleImportFile} className="hidden" />
+            <button onClick={() => importRef.current?.click()}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg">
+              <Icon name="upload" size={13} /> Import
+            </button>
+            <button onClick={handleExport}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg">
+              <Icon name="download" size={13} /> Export
+            </button>
+            <button onClick={onSignOut} title={`Sign out (${user?.email})`}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg">
+              <Icon name="logout" size={13} />
+              <span className="hidden sm:inline max-w-28 truncate">{user?.email}</span>
+            </button>
+            {saving && <Spinner size="sm" />}
+          </div>
+        </div>
+
+        {/* Mobile tabs */}
+        <div className="sm:hidden flex gap-1 pb-2 overflow-x-auto scrollbar-thin">
+          {TABS.map(t => (
+            <button key={t.id} onClick={() => setTab(t.id)}
+              className={`flex-shrink-0 flex items-center gap-1 px-3 py-1.5 rounded-md text-xs font-medium ${
+                tab === t.id ? "bg-indigo-50 text-indigo-700" : "text-slate-500 hover:bg-slate-50"
+              }`}>
+              <Icon name={t.icon} size={13} />{t.label}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      <main className="flex-1 max-w-7xl mx-auto w-full px-4 sm:px-6 py-6">
+        {tab === "dashboard"   && <Dashboard people={people} assignments={assignments} peopleById={peopleById} metrics={metrics} clientProjects={clientProjects} freeResources={freeResources} overAllocated={overAllocated} onAddPerson={() => setEditPerson("new")} onAddAssignment={() => setEditAssign("new")} />}
+        {tab === "people"      && <PeopleTab people={people} filteredPeople={filteredPeople} assignmentsByPerson={assignmentsByPerson} query={query} teamFilter={teamFilter} statusFilter={statusFilter} onQueryChange={setQuery} onTeamChange={setTeamFilter} onStatusChange={setStatusFilter} onAdd={() => setEditPerson("new")} onEdit={p => setEditPerson(p)} onDelete={confirmDeletePerson} />}
+        {tab === "assignments" && <AssignmentsTab assignments={assignments} people={people} peopleById={peopleById} onAdd={() => setEditAssign("new")} onEdit={a => setEditAssign(a)} onDelete={confirmDeleteAssignment} />}
+        {tab === "projects"    && <ProjectsTab clientProjects={clientProjects} peopleById={peopleById} />}
+      </main>
+
+      {editPerson && <PersonModal person={editPerson} people={people} onSave={savePerson} onClose={() => setEditPerson(null)} saving={saving} />}
+      {editAssign && <AssignmentModal assignment={editAssign} people={people} assignments={assignments} onSave={saveAssignment} onClose={() => setEditAssign(null)} saving={saving} />}
+      {confirm    && <ConfirmModal label={confirm.label} onYes={confirm.onYes} onNo={() => setConfirm(null)} />}
+
+      <footer className="border-t border-slate-100 px-6 py-3 text-center text-xs text-slate-400">
+        Resource Manager · Powered by Supabase
+      </footer>
+    </div>
+  );
+}
+
+// ============================================================
+// 19. ROOT — manages setup → login → main flow
+// ============================================================
+function Root() {
+  const [screen, setScreen] = useState("loading"); // loading | setup | login | main
+  const [sb,     setSb    ] = useState(null);
+  const [user,   setUser  ] = useState(null);
+
+  useEffect(() => {
+    const raw = localStorage.getItem(CONFIG_KEY);
+    if (!raw) { setScreen("setup"); return; }
+    let config;
+    try { config = JSON.parse(raw); } catch (_) { setScreen("setup"); return; }
+    if (!config.url || !config.anonKey) { setScreen("setup"); return; }
+
+    const client = createClient(config.url, config.anonKey);
+    setSb(client);
+
+    // Check existing session
+    client.auth.getSession().then(({ data: { session } }) => {
+      if (session?.user) { setUser(session.user); setScreen("main"); }
+      else                { setScreen("login"); }
+    }).catch(() => setScreen("login"));
+
+    // Listen for auth changes
+    const { data: { subscription } } = client.auth.onAuthStateChange((_event, session) => {
+      if (session?.user) { setUser(session.user); setScreen("main"); }
+      else               { setUser(null);          setScreen("login"); }
+    });
+    return () => subscription.unsubscribe();
+  }, []);
+
+  function handleSetupSave(config) {
+    localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
+    // Reload to re-init the client cleanly
+    window.location.reload();
+  }
+
+  function handleReconfigure() {
+    localStorage.removeItem(CONFIG_KEY);
+    window.location.reload();
+  }
+
+  async function handleSignOut() {
+    if (sb) await sb.auth.signOut();
+  }
+
+  if (screen === "loading") {
+    return (
+      <div className="min-h-screen flex items-center justify-center">
+        <Spinner />
+      </div>
+    );
+  }
+  if (screen === "setup") return <SetupScreen onSave={handleSetupSave} />;
+  if (screen === "login") return <LoginScreen sb={sb} onLogin={() => {}} onReconfigure={handleReconfigure} />;
+  return <MainApp sb={sb} user={user} onSignOut={handleSignOut} />;
+}
+
+// ============================================================
+// 20. MOUNT
+// ============================================================
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<Root />);
+
+</script>
+</body>
+</html>
