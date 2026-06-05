@@ -1,6 +1,6 @@
 # Resource Manager
 
-An internal web tool for **ThoughtSol** resource and delivery managers to see, at a glance, who is working on which client and project — replacing a manually maintained Excel workbook.
+An internal web tool for resource and delivery managers to see, at a glance, who is working on which client and project — replacing a manually maintained Excel workbook.
 
 > **Primary goal:** answer *"who is on client X?"* instantly and correctly, from a live, shared dataset.
 
